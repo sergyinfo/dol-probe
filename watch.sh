@@ -71,7 +71,9 @@ mkdir -p "$OUT_DIR"
 files=""
 while IFS= read -r href; do
   [ -n "$href" ] || continue
-  url="$(abs "$href")"; name="${href##*/}"
+  # Save under the canonical name: DOL has misspelt it ("Dislclosure"), and the LCA
+  # harvester only matches LCA_Disclosure_Data_FY…, so a misspelt file would be ignored.
+  url="$(abs "$href")"; name="$(printf '%s' "${href##*/}" | sed -E 's/^LCA_Dis[A-Za-z]*closure_Data/LCA_Disclosure_Data/')"
   echo "downloading $url"
   curl -fsS --retry 3 --retry-all-errors -o "$OUT_DIR/$name" "$url"
   python3 "$here/check_xlsx.py" "$OUT_DIR/$name"
