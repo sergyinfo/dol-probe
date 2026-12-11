@@ -1,0 +1,15 @@
+name: fy26-files
+on: workflow_dispatch
+jobs:
+  files:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          for q in 1 2 3 4; do
+            u="https://www.dol.gov/media/LCA_Disclosure_Data_FY2026_Q$q.xlsx"
+            curl -fsS -o "q$q.xlsx" "$u" && echo "Q$q $(stat -c%s q$q.xlsx) $(sha256sum q$q.xlsx | cut -c1-64)"
+            sleep 5
+          done
+          curl -fsSL https://huggingface.co/datasets/Nason/dol-visas-database/resolve/main/sources-2026-11-16.json -o src.json && grep -oE '"[^"]*LCA[^"]*FY2026[^"]*"|"sha256"[^,]*' src.json | head -20
+      - uses: actions/upload-artifact@v4
+        with: { name: lca-fy2026-q4, path: q4.xlsx, retention-days: 7 }
