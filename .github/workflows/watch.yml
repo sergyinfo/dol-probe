@@ -28,7 +28,11 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Mode
-        run: case "$MODE" in detect|upload|burst) echo "mode: $MODE" ;; *) echo "::error::unknown DOL_MODE '$MODE'"; exit 1 ;; esac
+        run: |
+          case "$MODE" in
+            detect|upload|burst) echo "mode: $MODE" ;;
+            *) echo "::error::unknown DOL_MODE '$MODE'"; exit 1 ;;
+          esac
       - uses: actions/checkout@v4
       - name: State (branch "state")
         id: state
