@@ -1,0 +1,105 @@
+name: dol-watch
+on:
+  schedule:
+    - cron: "0 10 * * *"   # daily 10:00 UTC, as the Mac agent did
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Treat the newest release as new (re-download it)"
+        type: boolean
+        default: false
+permissions:
+  contents: write          # the state branch
+concurrency: { group: dol-watch, cancel-in-progress: false }
+
+# Mode (repository variable DOL_MODE):
+#   detect (default) — read the page, notify on a new release; nothing uploaded, state unchanged
+#   upload           — also upload the fiscal year's files to s3://$DOL_S3_BUCKET/incoming/ and advance state
+#   burst            — also fire the LCA burst (EventBridge lca.manual / build.run)
+# Use upload/burst only once the LCA harvester rebuilds a year from all its files
+# (otherwise a burst would replace FY2026 with Q4 alone).
+env:
+  MODE: ${{ vars.DOL_MODE || 'detect' }}
+  AWS_REGION: us-east-1
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Last processed release (state branch)
+        id: state
+        run: |
+          if git fetch -q origin state 2>/dev/null; then
+            echo "value=$(git show origin/state:last-release | tr -d '[:space:]')" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=0000-0" >> "$GITHUB_OUTPUT"
+          fi
+      - run: pip install -q openpyxl
+      - name: Check DOL
+        id: watch
+        env:
+          STATE: ${{ steps.state.outputs.value }}
+          FORCE: ${{ inputs.force && '1' || '' }}
+          OUT_DIR: files
+        run: bash watch.sh
+      - name: Upload to the S3 inbox
+        if: steps.watch.outputs.new == 'true' && (env.MODE == 'upload' || env.MODE == 'burst')
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          BUCKET: ${{ secrets.DOL_S3_BUCKET }}
+        run: |
+          for f in ${{ steps.watch.outputs.files }}; do
+            aws s3 cp "files/$f" "s3://$BUCKET/incoming/$f" --only-show-errors \
+              --content-type application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+            echo "uploaded incoming/$f"
+          done
+      - name: Fire the LCA burst
+        if: steps.watch.outputs.new == 'true' && env.MODE == 'burst'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          RELEASE: ${{ steps.watch.outputs.newest }}
+          FILES: ${{ steps.watch.outputs.files }}
+        run: |
+          detail=$(jq -cn --arg r "$RELEASE" --arg f "$FILES" '{source:"github-dol-watch",release:$r,files:($f|split(" "))}')
+          jq -n --arg d "$detail" '[{Source:"lca.manual",DetailType:"build.run",Detail:$d}]' > entries.json
+          out=$(aws events put-events --entries file://entries.json)
+          echo "$out"
+          [ "$(echo "$out" | jq .FailedEntryCount)" = 0 ]
+      - name: Advance state
+        if: steps.watch.outputs.new == 'true' && (env.MODE == 'upload' || env.MODE == 'burst')
+        env:
+          RELEASE: ${{ steps.watch.outputs.newest }}
+        run: |
+          git config user.name "dol-watch"; git config user.email "dol-watch@users.noreply.github.com"
+          tmp=$(mktemp -d); cd "$tmp"; git init -q; git checkout -q -b state
+          echo "$RELEASE" > last-release; git add last-release; git commit -qm "last release $RELEASE"
+          git push -fq "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" state
+      - name: Discord
+        if: always() && (steps.watch.outputs.new == 'true' || failure())
+        env:
+          TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          CHANNEL: ${{ vars.DISCORD_CHANNEL_ID }}
+          OUTCOME: ${{ job.status }}
+          RELEASE: ${{ steps.watch.outputs.newest }}
+          FILES: ${{ steps.watch.outputs.files }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [ -n "$TOKEN" ] && [ -n "$CHANNEL" ] || { echo "Discord not configured"; exit 0; }
+          if [ "$OUTCOME" = success ]; then
+            case "$MODE" in
+              burst)  what="uploaded to the S3 inbox and the LCA burst was fired" ;;
+              upload) what="uploaded to the S3 inbox; burst NOT fired (DOL_MODE=upload)" ;;
+              *)      what="detected only (DOL_MODE=detect): nothing uploaded" ;;
+            esac
+            msg="dol-watch: new DOL LCA release $RELEASE ($FILES): $what. $RUN"
+          else
+            msg="dol-watch: run FAILED, see $RUN"
+          fi
+          jq -n --arg c "$msg" '{content:$c, allowed_mentions:{parse:[]}}' \
+            | curl -fsS -X POST -H "Authorization: Bot $TOKEN" -H 'Content-Type: application/json' \
+                -H 'User-Agent: DiscordBot (dol-watch, 1.0)' --data @- \
+                "https://discord.com/api/v10/channels/$CHANNEL/messages" >/dev/null
