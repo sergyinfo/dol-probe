@@ -1,0 +1,24 @@
+name: dol-probe
+on: [push, workflow_dispatch]
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: egress
+        run: curl -s https://ipinfo.io/json | grep -E '"(org|country|region)"'
+      - name: page via curl
+        run: |
+          curl -s -o page.html -w 'HTTP %{http_code}\n' https://www.dol.gov/agencies/eta/foreign-labor/performance
+          grep -o '<title>[^<]*' page.html | head -1
+          grep -oE '[^"/]*LCA_Dis[A-Za-z]*closure_Data_FY2026[^"]*\.xlsx' page.html | sort -u
+      - name: page via headless Chrome
+        run: |
+          google-chrome --headless=new --disable-gpu --dump-dom https://www.dol.gov/agencies/eta/foreign-labor/performance > dom.html 2>/dev/null || true
+          grep -o '<title>[^<]*' dom.html | head -1
+          grep -oE 'href="[^"]*LCA_Dis[A-Za-z]*closure_Data_FY2026[^"]*\.xlsx' dom.html | sort -u
+      - name: Q4 file HEAD
+        run: |
+          for u in $(grep -ohE 'https?://[^"]*LCA_Dis[A-Za-z]*closure_Data_FY2026_Q4[^"]*\.xlsx|/sites/[^"]*LCA_Dis[A-Za-z]*closure_Data_FY2026_Q4[^"]*\.xlsx' page.html dom.html | sort -u); do
+            case "$u" in http*) ;; *) u="https://www.dol.gov$u";; esac
+            echo "$u"; curl -sIL "$u" | grep -iE '^(HTTP|content-length|content-type)'
+          done
