@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: "Treat the newest release as new (re-download it)"
+        description: "Treat the newest release as new (announce / re-download it)"
         type: boolean
         default: false
 permissions:
@@ -13,8 +13,8 @@ permissions:
 concurrency: { group: dol-watch, cancel-in-progress: false }
 
 # Mode (repository variable DOL_MODE):
-#   detect (default) — read the page, notify on a new release; nothing uploaded, state unchanged
-#   upload           — also upload the fiscal year's files to s3://$DOL_S3_BUCKET/incoming/ and advance state
+#   detect (default) — read the page, announce a new release once; nothing downloaded or uploaded
+#   upload           — download the fiscal year's files, upload them to s3://$DOL_S3_BUCKET/incoming/, advance state
 #   burst            — also fire the LCA burst (EventBridge lca.manual / build.run)
 # Use upload/burst only once the LCA harvester rebuilds a year from all its files
 # (otherwise a burst would replace FY2026 with Q4 alone).
@@ -27,21 +27,31 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
+      - name: Mode
+        run: case "$MODE" in detect|upload|burst) echo "mode: $MODE" ;; *) echo "::error::unknown DOL_MODE '$MODE'"; exit 1 ;; esac
       - uses: actions/checkout@v4
-      - name: Last processed release (state branch)
+      - name: State (branch "state")
         id: state
         run: |
-          if git fetch -q origin state 2>/dev/null; then
-            echo "value=$(git show origin/state:last-release | tr -d '[:space:]')" >> "$GITHUB_OUTPUT"
-          else
-            echo "value=0000-0" >> "$GITHUB_OUTPUT"
+          # A missing branch is a fresh start; any other fetch error stops the run
+          # (falling back to 0000-0 would re-upload and re-fire a burst).
+          set +e; git ls-remote --exit-code --heads origin state >/dev/null; rc=$?; set -e
+          if [ "$rc" = 2 ]; then
+            echo "release=0000-0" >> "$GITHUB_OUTPUT"; echo "notified=0000-0" >> "$GITHUB_OUTPUT"; exit 0
           fi
+          [ "$rc" = 0 ] || { echo "::error::cannot read the state branch (git ls-remote exit $rc)"; exit 1; }
+          git fetch -q origin state
+          rel=$(git show origin/state:last-release | tr -d '[:space:]')
+          noti=$(git show origin/state:last-notified 2>/dev/null | tr -d '[:space:]' || true)
+          echo "release=$rel" >> "$GITHUB_OUTPUT"; echo "notified=${noti:-$rel}" >> "$GITHUB_OUTPUT"
       - run: pip install -q openpyxl
       - name: Check DOL
         id: watch
         env:
-          STATE: ${{ steps.state.outputs.value }}
+          STATE: ${{ steps.state.outputs.release }}
+          NOTIFIED: ${{ steps.state.outputs.notified }}
           FORCE: ${{ inputs.force && '1' || '' }}
+          DOWNLOAD: ${{ (vars.DOL_MODE == 'upload' || vars.DOL_MODE == 'burst') && '1' || '' }}
           OUT_DIR: files
         run: bash watch.sh
       - name: Upload to the S3 inbox
@@ -50,8 +60,9 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           BUCKET: ${{ secrets.DOL_S3_BUCKET }}
+          FILES: ${{ steps.watch.outputs.files }}
         run: |
-          for f in ${{ steps.watch.outputs.files }}; do
+          for f in $FILES; do
             aws s3 cp "files/$f" "s3://$BUCKET/incoming/$f" --only-show-errors \
               --content-type application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
             echo "uploaded incoming/$f"
@@ -69,17 +80,21 @@ jobs:
           out=$(aws events put-events --entries file://entries.json)
           echo "$out"
           [ "$(echo "$out" | jq .FailedEntryCount)" = 0 ]
-      - name: Advance state
-        if: steps.watch.outputs.new == 'true' && (env.MODE == 'upload' || env.MODE == 'burst')
+      - name: Save state
+        if: steps.watch.outputs.new == 'true' && (steps.watch.outputs.announce == 'true' || env.MODE != 'detect')
         env:
-          RELEASE: ${{ steps.watch.outputs.newest }}
+          NEWEST: ${{ steps.watch.outputs.newest }}
+          RELEASE: ${{ steps.state.outputs.release }}
         run: |
-          git config user.name "dol-watch"; git config user.email "dol-watch@users.noreply.github.com"
+          # upload/burst: the release is processed. detect: only the announcement is recorded.
+          rel="$RELEASE"; [ "$MODE" = detect ] || rel="$NEWEST"
           tmp=$(mktemp -d); cd "$tmp"; git init -q; git checkout -q -b state
-          echo "$RELEASE" > last-release; git add last-release; git commit -qm "last release $RELEASE"
+          echo "$rel" > last-release; echo "$NEWEST" > last-notified; git add last-release last-notified
+          git -c user.name=dol-watch -c user.email=dol-watch@users.noreply.github.com \
+            commit -qm "last release $rel, announced $NEWEST ($MODE)"
           git push -fq "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" state
       - name: Discord
-        if: always() && (steps.watch.outputs.new == 'true' || failure())
+        if: always() && ((steps.watch.outputs.new == 'true' && (steps.watch.outputs.announce == 'true' || env.MODE != 'detect')) || failure())
         env:
           TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           CHANNEL: ${{ vars.DISCORD_CHANNEL_ID }}
@@ -93,11 +108,11 @@ jobs:
             case "$MODE" in
               burst)  what="uploaded to the S3 inbox and the LCA burst was fired" ;;
               upload) what="uploaded to the S3 inbox; burst NOT fired (DOL_MODE=upload)" ;;
-              *)      what="detected only (DOL_MODE=detect): nothing uploaded" ;;
+              detect) what="detected only (DOL_MODE=detect): nothing downloaded or uploaded; announced once" ;;
             esac
             msg="dol-watch: new DOL LCA release $RELEASE ($FILES): $what. $RUN"
           else
-            msg="dol-watch: run FAILED, see $RUN"
+            msg="dol-watch: run FAILED (see the failed step's log): $RUN"
           fi
           jq -n --arg c "$msg" '{content:$c, allowed_mentions:{parse:[]}}' \
             | curl -fsS -X POST -H "Authorization: Bot $TOKEN" -H 'Content-Type: application/json' \

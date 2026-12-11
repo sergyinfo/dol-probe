@@ -9,10 +9,13 @@
 #
 # Plain curl, identifying as itself. DOL denies Ukrainian IPs (2026-10-31 on), so
 # this runs on a GitHub-hosted runner in the US; one page read a day, one download
-# per release.
+# per release (none in detect mode).
 #
-# Env: STATE (last processed "YYYY-Q"), OUT_DIR, FORCE ("1" = treat the newest as
-# new), START_YEAR (default 2020). Writes key=value lines to $GITHUB_OUTPUT (or stdout).
+# Env: STATE (last processed "YYYY-Q"), NOTIFIED (last release already announced),
+# OUT_DIR, DOWNLOAD ("1" = download the files; detect mode leaves it off), FORCE ("1" =
+# treat the newest as new), START_YEAR (default 2020).
+# Writes key=value lines to $GITHUB_OUTPUT (or stdout): newest, state, new, announce,
+# year, files.
 set -euo pipefail
 export LC_ALL=C
 DOL_URL="https://www.dol.gov/agencies/eta/foreign-labor/performance"
@@ -32,8 +35,11 @@ fi
 
 # hrefs of LCA disclosure files; DOL has misspelt the name ("Dislclosure"), so the
 # match tolerates it but still excludes the LCA_Appendix_A / LCA_Worksites sub-files.
+# One link per canonical file name (the page may link a file twice, or under the
+# misspelt name too).
 links="$(grep -oE 'href="[^"]*\.xlsx"' "$page" | sed -E 's/^href="//; s/"$//' \
-  | grep -E '/LCA_Dis[A-Za-z]*closure_Data_FY20[0-9]{2}(_Q[1-4])?\.xlsx$' | sort -u || true)"
+  | grep -E '/LCA_Dis[A-Za-z]*closure_Data_FY20[0-9]{2}(_Q[1-4])?\.xlsx$' \
+  | awk '{ n = $0; sub(/.*\//, "", n); sub(/^LCA_Dis[A-Za-z]*closure_Data/, "LCA_Disclosure_Data", n); if (!(n in seen)) { seen[n] = 1; print } }' || true)"
 [ -n "$links" ] || { echo "::error::no LCA disclosure links on the DOL page (layout change?)"; exit 3; }
 
 best=""; while IFS= read -r href; do
@@ -50,6 +56,8 @@ echo "newest on page: $best; last processed: $STATE"
 if [[ ! "$best" > "$STATE" ]] && [ "${FORCE:-}" != 1 ]; then
   echo "no new release"; echo "new=false" >> "$OUT"; exit 0
 fi
+# Announce a release once (detect mode never advances STATE).
+if [[ "$best" > "${NOTIFIED:-0000-0}" ]] || [ "${FORCE:-}" = 1 ]; then echo "announce=true" >> "$OUT"; else echo "announce=false" >> "$OUT"; fi
 
 year="${best%-*}"; maxq="${best#*-}"
 abs() { case "$1" in http*) echo "$1" ;; *) echo "https://www.dol.gov$1" ;; esac; }
@@ -67,8 +75,17 @@ else
   done
 fi
 
-mkdir -p "$OUT_DIR"
 files=""
+if [ "${DOWNLOAD:-}" != 1 ]; then
+  # Detect mode: the set is complete on the page; list it, download nothing.
+  while IFS= read -r href; do
+    [ -n "$href" ] || continue
+    files="$files$(printf '%s' "${href##*/}" | sed -E 's/^LCA_Dis[A-Za-z]*closure_Data/LCA_Disclosure_Data/') "
+  done <<< "$set_links"
+  { echo "new=true"; echo "year=$year"; echo "files=${files% }"; } >> "$OUT"
+  exit 0
+fi
+mkdir -p "$OUT_DIR"
 while IFS= read -r href; do
   [ -n "$href" ] || continue
   # Save under the canonical name: DOL has misspelt it ("Dislclosure"), and the LCA

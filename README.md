@@ -11,11 +11,11 @@ on the `DOL_MODE` repository variable:
 
 | `DOL_MODE` | Does |
 |---|---|
-| `detect` (default) | notifies Discord; nothing uploaded, state unchanged |
-| `upload` | uploads the files to the S3 inbox and advances state |
+| `detect` (default) | announces a new release in Discord once; nothing downloaded or uploaded |
+| `upload` | downloads and checks the files, uploads them to the S3 inbox, advances state |
 | `burst` | also fires the pipeline (`lca.manual` / `build.run`) |
 
-State: branch `state`, file `last-release` (`YYYY-Q`).
+State: branch `state`, files `last-release` (processed, `YYYY-Q`) and `last-notified` (announced).
 Secrets: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (upload-only key),
 `DOL_S3_BUCKET`, `DISCORD_BOT_TOKEN`. Variables: `DOL_MODE`, `DISCORD_CHANNEL_ID`.
 
